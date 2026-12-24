@@ -3,12 +3,19 @@ import math
 from isaacsim import SimulationApp
 
 # 04.6: "elbow"   |   04.7: "raise_hand"   |   05–06: "reach"
-# 07: "vision"  桌面与 RGB-D 相机
-DEMO = "vision"
+# 07–09: "vision"  G1 头部 RGB-D、OpenCV 识别与视觉定位
+# 10: "visual_reach"  用头部视觉找到红方块，右手伸到方块前上方
+# 11: "agent"  输入指令交给 VLM，或用数字单独测试技能
+DEMO = "agent"
+USE_CAMERA = DEMO in ("vision", "visual_reach", "agent")
+if DEMO == "agent":
+    from simulation.agent import read_task, run_task
+    task, planner = read_task()
+
 TARGET_ID = "red"  # 仅用于 "reach"，也可以选 "blue"
 
 config = {"headless": False}
-if DEMO == "vision":
+if USE_CAMERA:
     config.update(width=960, height=540, limit_cpu_threads=4, multi_gpu=False, anti_aliasing=0)
 simulation_app = SimulationApp(config)
 
@@ -100,12 +107,13 @@ def run_hand_raise(robot, wrist):
 try:
     env = SimulationEnvironment()
     robot = G1Robot()
-    if DEMO == "vision":
-        from simulation.tabletop import build_tabletop, MAT_Z
-        from simulation.vision import create_camera, capture_frame, save_frame
+    if USE_CAMERA:
+        from simulation.tabletop import build_tabletop
+        from simulation.vision import OUTPUT, create_camera
+        from simulation.skills import DeskSkills
 
-        objects = build_tabletop(env.stage)
-        sensor = create_camera()
+        build_tabletop(env.stage, skill_demo=(DEMO == "agent"))
+        sensor = create_camera(robot, env.stage)
     elif DEMO == "elbow":
         pos, ori = robot.get_pose()
         print(pos)
@@ -118,17 +126,25 @@ try:
         if DEMO == "reach":
             show_targets(env.stage)
 
-    # Front-right view with fill light so the hand is visible against the torso.
+    # 视觉实验默认显示头部画面，切换到 Perspective 可从外部观察。
     fill = DomeLight("/World/FillLight")
     fill.set_intensities(350)
     simulation_app.update()
-    if DEMO == "vision":
+    if DEMO in ("visual_reach", "agent"):
+        eye, look_at = [0.53, -1.22, 1.17], [0.3, -0.1, 0.96]
+    elif USE_CAMERA:
         eye, look_at = [1.75, -2.42, 1.75], [0.31, 0.0, 0.69]
     elif DEMO == "reach":
         eye, look_at = [0.37, -1.42, 1.18], [0.14, -0.12, 1.01]
     else:
         eye, look_at = [2.3, -1.6, 1.3], [0.06, -0.04, 0.74]
     ViewportManager.set_camera_view("/OmniverseKit_Persp", eye=eye, target=look_at)
+
+    if USE_CAMERA:
+        from omni.kit.viewport.utility import get_active_viewport
+        viewport = get_active_viewport()
+        if viewport is not None:
+            viewport.camera_path = sensor[0].authoring_object.paths[0]
 
     app_utils.play()
     try:
@@ -139,15 +155,21 @@ try:
         else:
             raise RuntimeError("G1 physics did not initialize")
 
-        if DEMO == "vision":
+        if USE_CAMERA:
             # 先让物体落稳，再获取同一次更新的彩色图与深度图。
             for _ in range(round(0.75 / SimulationManager.get_physics_dt())):
                 simulation_app.update()
-            for name, body, half_height in objects:
-                xyz = body.get_world_poses()[0].numpy()[0]
-                print(f"{name} xyz (m)={xyz.round(4)}  gap={1000*(xyz[2]-half_height-MAT_Z):.2f} mm")
-            rgb, depth = capture_frame(sensor, simulation_app)
-            save_frame(rgb, depth)
+            skills = DeskSkills(robot, sensor, simulation_app)
+            if DEMO == "agent":
+                import json
+
+                decide = skills.responsive(planner) if planner else None
+                report = run_task(task, decide, skills)
+                (OUTPUT / "agent.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+            else:
+                _, objects = skills.observe()
+                if DEMO == "visual_reach":
+                    skills.reach_object("red_cube", objects)
         elif DEMO == "reach":
             reach_target(robot, wrist, TARGET_ID, simulation_app)
         elif DEMO == "raise_hand":
@@ -155,7 +177,7 @@ try:
         elif DEMO == "elbow":
             run_elbow_demo(robot)
         else:
-            raise ValueError("Choose 'vision', 'reach', 'raise_hand' or 'elbow'")
+            raise ValueError("Choose 'agent', 'visual_reach', 'vision', 'reach', 'raise_hand' or 'elbow'")
     finally:
         app_utils.pause()
 
