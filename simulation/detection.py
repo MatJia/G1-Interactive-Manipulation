@@ -98,7 +98,7 @@ def localize(rgb, objects, waist_rad):
     return table
 
 
-def run_detection(rgb, depth, output, waist_rad=None):
+def run_detection(rgb, depth, output, waist_rad=None, *, return_pose=False):
     objects, mask = detect_objects(rgb, depth)
     table = localize(rgb, objects, waist_rad)
     # 相机给 RGB，OpenCV 保存彩色图用 BGR。
@@ -136,7 +136,7 @@ def run_detection(rgb, depth, output, waist_rad=None):
             raise OSError(f"Could not save {name}")
     (output / "objects.json").write_text(json.dumps(objects, indent=2), encoding="utf-8")
     print(f"OpenCV  {len(objects)} objects -> {output / 'detected.png'}")
-    return objects
+    return (objects, table) if return_pose else objects
 
 
 if __name__ == "__main__":

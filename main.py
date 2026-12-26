@@ -1,4 +1,5 @@
 import math
+import os
 
 from isaacsim import SimulationApp
 
@@ -7,15 +8,32 @@ from isaacsim import SimulationApp
 # 10: "visual_reach"  用头部视觉找到红方块，右手伸到方块前上方
 # 11: "agent"  输入指令交给 VLM，或用数字单独测试技能
 DEMO = "agent"
-USE_CAMERA = DEMO in ("vision", "visual_reach", "agent")
+actions = None
 if DEMO == "agent":
     from simulation.agent import read_task, run_task
     task, planner = read_task()
+    from simulation.skill_api import parse_task, preflight
+
+    if planner is None and (task.startswith(("{", "[")) or task in ("6", "6 chat", "7", "8", "8 chat")):
+        scene, actions = parse_task(task)
+        DEMO = {"desk": "agent", "arms": "unitree", "walk": "walk", "targets": "reach",
+                "navigation": "navigation", "shelf": "pickup"}[scene]
+    elif getattr(planner, "shelf", False):
+        DEMO = "pickup"
+    elif task == "4" and planner is None:
+        DEMO = "unitree"
+        actions = preflight("arms", [{"skill": "arm_demo"}])
+    elif planner is None and task.split()[0] == "5":
+        from simulation.walk_skills import walk_plan
+        actions = preflight("walk", [{"skill": "stop_walking" if key == "stop" else key, "seconds": dt}
+                                     for key, dt in walk_plan(task)])
+        DEMO = "walk"
+USE_CAMERA = DEMO in ("vision", "visual_reach", "agent")
 
 TARGET_ID = "red"  # 仅用于 "reach"，也可以选 "blue"
 
-config = {"headless": False}
-if USE_CAMERA:
+config = {"headless": os.environ.get("G1_HEADLESS") == "1"}
+if USE_CAMERA or DEMO in ("walk", "pickup", "navigation"):
     config.update(width=960, height=540, limit_cpu_threads=4, multi_gpu=False, anti_aliasing=0)
 simulation_app = SimulationApp(config)
 
@@ -26,9 +44,10 @@ from isaacsim.core.experimental.prims import RigidPrim
 from isaacsim.core.rendering_manager import ViewportManager
 from isaacsim.core.simulation_manager import SimulationManager
 
+from simulation.runtime import arms_api, desk_api, execute, navigation_api, save_run, walking_api, targets_api
 from simulation.environment import SimulationEnvironment
 from simulation.robot import G1Robot
-from simulation.reach import WRIST, show_targets, reach_target
+from simulation.reach import WRIST, show_targets
 
 # Absolute joint angles in degrees. The same key order is used for indices and angles.
 RAISED_DEG = {
@@ -106,14 +125,34 @@ def run_hand_raise(robot, wrist):
 
 try:
     env = SimulationEnvironment()
+    if DEMO in ("walk", "pickup", "navigation"):
+        from isaacsim.sensors.experimental.physics import IMU, IMUSensor
+        from simulation.locomotion import build_walk_grid, configure_feet
+        # 单台 G1 的行走反馈和 ONNX 都在 CPU，任务 6 也用 CPU 跑物理。相机仍用 RTX。
+        SimulationManager.setup_simulation(dt=0.005, device="cpu" if DEMO in ("pickup", "navigation") else None)
     robot = G1Robot()
-    if USE_CAMERA:
+    if DEMO in ("walk", "pickup", "navigation"):
+        configure_feet(env.stage, robot)
+        if DEMO == "pickup":
+            from simulation.pick_scene import build_pick_scene
+            from simulation.vision import create_camera
+            from simulation.pickup import run_pick
+            block = build_pick_scene(env.stage, .86, 1.145)
+            sensor = create_camera(robot, env.stage)
+        if DEMO == "navigation":
+            from simulation.navigation import GOAL, build_course
+            build_course(env.stage, actions[0].get("goal_m", GOAL))
+        build_walk_grid(env.stage)
+        imu = IMUSensor(IMU.create(f"{robot.prim_path}/pelvis/walk_imu"))
+    elif USE_CAMERA:
         from simulation.tabletop import build_tabletop
         from simulation.vision import OUTPUT, create_camera
         from simulation.skills import DeskSkills
 
         build_tabletop(env.stage, skill_demo=(DEMO == "agent"))
         sensor = create_camera(robot, env.stage)
+    elif DEMO == "unitree":
+        wrist = RigidPrim(f"{robot.prim_path}/{WRIST}")
     elif DEMO == "elbow":
         pos, ori = robot.get_pose()
         print(pos)
@@ -128,10 +167,18 @@ try:
 
     # 视觉实验默认显示头部画面，切换到 Perspective 可从外部观察。
     fill = DomeLight("/World/FillLight")
-    fill.set_intensities(350)
+    fill.set_intensities(500 if DEMO == "pickup" else 350)
     simulation_app.update()
-    if DEMO in ("visual_reach", "agent"):
+    if DEMO == "pickup":
+        eye, look_at = [3.2, -1.8, 1.44], [.52, .58, .7]
+    elif DEMO == "navigation":
+        eye, look_at = [1.25, -4.0, 4.2], [1.25, .18, .32]
+    elif DEMO == "walk":
+        eye, look_at = [2.85, -3.35, 1.72], [0.35, 0.0, 0.74]
+    elif DEMO in ("visual_reach", "agent"):
         eye, look_at = [0.53, -1.22, 1.17], [0.3, -0.1, 0.96]
+    elif DEMO == "unitree":
+        eye, look_at = [1.12, -0.75, 1.31], [0.24, 0.0, 0.98]
     elif USE_CAMERA:
         eye, look_at = [1.75, -2.42, 1.75], [0.31, 0.0, 0.69]
     elif DEMO == "reach":
@@ -146,6 +193,8 @@ try:
         if viewport is not None:
             viewport.camera_path = sensor[0].authoring_object.paths[0]
 
+    if DEMO in ("walk", "pickup", "navigation"):
+        simulation_app.update()
     app_utils.play()
     try:
         for _ in range(10):
@@ -155,33 +204,58 @@ try:
         else:
             raise RuntimeError("G1 physics did not initialize")
 
-        if USE_CAMERA:
+        if DEMO == "pickup":
+            simulation_app.update()
+            decide = None
+            if planner:
+                from simulation.skills import DeskSkills
+                request = DeskSkills(robot, sensor, simulation_app).responsive(planner)
+
+                def decide(rgb, feedback):
+                    return request(task[6:].strip(), rgb, feedback)
+            run_pick(robot, imu, sensor, block, simulation_app, chat=task in ("6 chat", "8 chat"),
+                     actions=actions, planner=decide)
+        elif DEMO in ("navigation", "walk"):
+            simulation_app.update()
+            bind = navigation_api if DEMO == "navigation" else walking_api
+            execute(bind(robot, imu, simulation_app), actions)
+        elif USE_CAMERA:
             # 先让物体落稳，再获取同一次更新的彩色图与深度图。
             for _ in range(round(0.75 / SimulationManager.get_physics_dt())):
                 simulation_app.update()
             skills = DeskSkills(robot, sensor, simulation_app)
-            if DEMO == "agent":
+            if actions is not None:
+                execute(desk_api(skills)[0], actions)
+            elif DEMO == "agent":
                 import json
 
                 decide = skills.responsive(planner) if planner else None
                 report = run_task(task, decide, skills)
+                save_run(dict(report, scene="desk"))
                 (OUTPUT / "agent.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
             else:
                 _, objects = skills.observe()
                 if DEMO == "visual_reach":
                     skills.reach_object("red_cube", objects)
         elif DEMO == "reach":
-            reach_target(robot, wrist, TARGET_ID, simulation_app)
+            if actions is None:
+                actions = [{"skill": "reach_target", "target": TARGET_ID}]
+            execute(targets_api(robot, wrist, simulation_app), actions)
+        elif DEMO == "unitree":
+            api = arms_api(robot, simulation_app, SimulationManager.get_physics_dt(),
+                           lambda: run_hand_raise(robot, wrist), lambda: run_elbow_demo(robot))
+            execute(api, actions or [{"skill": "arm_demo"}])
         elif DEMO == "raise_hand":
             run_hand_raise(robot, wrist)
         elif DEMO == "elbow":
             run_elbow_demo(robot)
         else:
-            raise ValueError("Choose 'agent', 'visual_reach', 'vision', 'reach', 'raise_hand' or 'elbow'")
+            raise ValueError("Choose 'agent', 'walk', 'unitree', 'visual_reach', 'vision', 'reach', 'raise_hand' or 'elbow'")
     finally:
         app_utils.pause()
 
-    while simulation_app.is_running():
-        simulation_app.update()
+    if os.environ.get("G1_EXIT_AFTER_TASK") != "1":
+        while simulation_app.is_running():
+            simulation_app.update()
 finally:
     simulation_app.close()

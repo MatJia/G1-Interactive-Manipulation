@@ -1,7 +1,7 @@
 """G1 技能库。所有 Isaac 操作都在仿真主线程执行。"""
 import json
 from concurrent.futures import ThreadPoolExecutor
-from time import monotonic
+from time import monotonic, sleep
 
 from PIL import Image
 import isaacsim.core.experimental.utils.app as timeline
@@ -21,7 +21,8 @@ class DeskSkills:
         waist = [self.robot.get_joint_pos(f"waist_{axis}_joint")
                  for axis in ("yaw", "roll", "pitch")]
         save_frame(rgb, depth)
-        objects = run_detection(rgb, depth, OUTPUT, waist)
+        objects, table = run_detection(rgb, depth, OUTPUT, waist, return_pose=True)
+        self.table_rms_px = None if table is None else table[2]
         return rgb, objects
 
     def reach_object(self, target, objects):
@@ -38,18 +39,23 @@ class DeskSkills:
         def decide(task, rgb, feedback):
             timeline.pause()
             pool = ThreadPoolExecutor(max_workers=1)
+            future = pool.submit(planner, task, rgb, feedback)
             try:
-                future = pool.submit(planner, task, rgb, feedback)
-                deadline = monotonic() + 60
+                deadline = monotonic() + getattr(planner, 'timeout', 60)
                 while not future.done():
                     if not self.app.is_running() or monotonic() > deadline:
                         raise RuntimeError("VLM cancelled or timed out")
                     self.app.update()
+                    if decide.mode == "chat":
+                        sleep(0.04)  # 等待人工回合时减少无效渲染
                 if not self.app.is_running():
                     raise RuntimeError("window closed")
                 return future.result()
             finally:
+                if not future.done() and hasattr(planner, "cancelled"):
+                    planner.cancelled.set()
                 pool.shutdown(wait=False, cancel_futures=True)
                 if self.app.is_running():
                     timeline.play()
+        decide.mode = getattr(planner, "mode", "vlm")
         return decide
